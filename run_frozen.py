@@ -2313,7 +2313,42 @@ LINE_TEAM, LINE_TOTAL = 1.5, 2.5
 RULE_A_INDEX = 70            # team index limit
 RULE_B_INDEX = 30            # match index limit
 PASS_RULE = "passes, same as fouls"
-SEASON_TAG = "frozen_v1"     # picks are saved per league-season under this tag
+SEASON_TAG = "conv_v1"       # picks are saved per league-season under this tag (new tag: the conversion filter is part of every saved pick)
+
+# ---------------- CONVERSION-RATE FILTER (the last filter, frozen) ----------------
+# Attack conversion = goals scored / shots taken.  Defence conversion = goals conceded / shots faced.  Past matches only (season to date).
+# STYLE version: a team's conversion is measured ONLY in matches against opponents of the same k-means style group as today's opponent
+#   (groups come from build_kmeans on the matches before the match day; K_GROUPS = 5, as in the model code).
+# Low / mid / high = bottom / middle / top third of the league's teams for that measure (and for that opponent group).
+# A pairing = one team's ATTACK vs the other team's DEFENCE. It passes when both are low, or one is low and the other mid.
+#   Rule A (team T v opponent O): pairing(T attack, O defence) passes.
+#   Rule B: BOTH pairings pass (home attack v away defence, and away attack v home defence).
+# ALL version (reference only, no style split): same thing with each team's conversion over all its matches.
+MIN_VS_MATCHES = 3           # matches needed against that style group (STYLE version)
+MIN_VS_SHOTS = 25            # shots needed in those matches
+MIN_ALL_MATCHES = 5          # matches needed for the ALL version
+MIN_BAND_TEAMS = 8           # teams needed in a league to set low/high cut-offs
+PASS2 = {                    # pre-registered for the picks KEPT by the conversion filter
+    "A": {"min_picks": 500, "min_hit": 0.72},
+    "B": {"min_picks": 100, "min_hit": 0.75},
+}
+# A filtered rule PASSES only if: picks >= min_picks, hit rate >= min_hit, Wilson lower bound > base rate, AND kept picks beat the removed ones.
+
+# ---------------- WIN RULES (pick the team to WIN; a draw counts as a loss) ----------------
+# Per team, from past matches only (points: win 3, draw 1, loss 0), each variable -1 / 0 / +1 = bottom / middle / top third of the league:
+#   F  (form)             = points per game over the last FORM_WINDOW matches
+#   VP (venue performance)= points per game in matches at today's venue (home for the home team, away for the away team)
+#   TP (tactical perf.)   = points per game against opponents of the same k-means style group as today's opponent
+# W1 : both teams F = -1 and VP = -1, and their TP differs (+1 v -1)  -> pick the TP +1 team
+# W2a: team X (F +1, VP -1) v team Y (F -1, VP +1)                    -> pick X (the good-form team)
+# W2b: same match as W2a                                              -> pick Y (the good-venue team)   (direction was not specified: both are tested)
+# W3 : team X (F -1, VP +1, TP +1) v team Y (F +1, VP -1, TP -1)       -> pick X
+# CONVERSION FILTER FOR WINS: the picked (stronger) team needs a HIGH attack conversion and the other (weaker) team a LOW attack conversion.
+#   Same tolerance as the unders: it passes when both are as wanted, or one is as wanted and the other mid
+#   (pick high + opponent low, pick high + opponent mid, or pick mid + opponent low). Each team's conversion is measured against the other's style group.
+WIN_RULES = ("W1", "W2a", "W2b", "W3")
+PASS_W = {"min_picks": 200, "min_hit": 0.60}       # before the conversion filter (pre-registered)
+PASS2_W = {"min_picks": 100, "min_hit": 0.60}      # picks KEPT by the conversion filter, which must also beat the removed ones
 
 # ---------------- PRE-REGISTERED PASS CRITERIA (edit before the first run, not after) ----------------
 PASS = {
@@ -2323,6 +2358,9 @@ PASS = {
 # A rule PASSES only if ALL hold: picks >= min_picks, pooled hit rate >= min_hit, Wilson 95% lower bound > the pooled base rate of its picks.
 MIN_LEAGUE_PICKS = 10        # a league is listed with a verdict-colour (beats / trails its base) only with this many picks
 TICKET, TICKET_FAILS = 20, 2
+for _r in ("W1", "W2a", "W2b", "W3"):
+    PASS[_r] = dict(PASS_W)
+    PASS2[_r] = dict(PASS2_W)
 
 # ---------------- RUN SETTINGS ----------------
 FETCH_SLICE = tuple(int(x) for x in os.environ.get("ARI_SLICE", "0,10").split(","))   # leagues to scrape in this run (indexes into LEAGUES); others are read from saved results only
@@ -2347,9 +2385,12 @@ CALENDAR = {"swe.1", "nor.1", "fin.1", "irl.1", "isl.1", "usa.1", "usa.usl.1", "
             "uru.1", "par.1", "per.1", "ecu.1", "ven.1", "bol.1", "crc.1", "jpn.1", "kor.1", "chn.1"}
 
 _FROZEN_TEXT = json.dumps([MIN_PRIOR, LINE_TEAM, LINE_TOTAL, RULE_A_INDEX, RULE_B_INDEX, PASS_RULE, MIN_TEAM_GAMES,
-                           FORM_WINDOW, MIN_FORM, MIN_VENUE, W_SF, W_VS, W_CF, W_VC, LOW_PCT, HIGH_PCT, PASS_MIN_GAMES])
+                           FORM_WINDOW, MIN_FORM, MIN_VENUE, W_SF, W_VS, W_CF, W_VC, LOW_PCT, HIGH_PCT, PASS_MIN_GAMES,
+                           K_GROUPS, MIN_VS_MATCHES, MIN_VS_SHOTS, MIN_ALL_MATCHES, MIN_BAND_TEAMS, PASS, PASS2, WIN_RULES])
 FINGERPRINT = hashlib.sha1(_FROZEN_TEXT.encode()).hexdigest()[:10]
 
+
+os.makedirs(CACHE_DIR, exist_ok=True)   # the saved-data folder must exist before the first save (a fresh machine has none)
 
 # ---------------- data: scores per day (same as the earlier back-test) ----------------
 def _goals_day(code, d):
@@ -2405,6 +2446,191 @@ def _purge_recent(code):
 
 
 # ---------------- the frozen rules ----------------
+# ---------------- conversion tables (cached per match day) ----------------
+CUR = {"key": None}
+_CONV = {}
+
+
+def _band_map(table, group_of, min_matches, min_shots):
+    """{key: -1/0/+1} using thirds across teams (per opponent group when the key is (team, group))."""
+    vals = {}
+    for k, (goals, shots, n) in table.items():
+        if n >= min_matches and shots >= min_shots:
+            vals.setdefault(group_of(k), []).append((k, goals / shots))
+    out = {}
+    for g, items in vals.items():
+        if len(items) < MIN_BAND_TEAMS:
+            continue
+        ct = cuts([r for _, r in items])
+        for k, r in items:
+            out[k] = disc(r, ct)
+    return out
+
+
+def conv_info(prior, day):
+    key = (CUR["key"], day)
+    if key in _CONV:
+        return _CONV[key]
+    team_group, _, _ = build_kmeans(prior)
+    att, dfn, att_all, dfn_all = {}, {}, {}, {}
+
+    def add(tab, k, a, b):
+        r = tab.setdefault(k, [0.0, 0.0, 0])
+        r[0] += a
+        r[1] += b
+        r[2] += 1
+
+    for m in prior:
+        st = m.get("stats")
+        if not st:
+            continue
+        sh = [_stat((st[i] or {}).get("totalShots")) for i in (0, 1)]
+        if sh[0] is None or sh[1] is None:
+            continue
+        g = m["shots"]
+        for i, (team, opp) in enumerate(((m["home"], m["away"]), (m["away"], m["home"]))):
+            gf, ga, sf, sa = g[i], g[1 - i], sh[i], sh[1 - i]
+            add(att_all, team, gf, sf)
+            add(dfn_all, team, ga, sa)
+            go = team_group.get(opp)
+            if go is not None:
+                add(att, (team, go), gf, sf)
+                add(dfn, (team, go), ga, sa)
+    info = {"group": team_group,
+            "att": _band_map(att, lambda k: k[1], MIN_VS_MATCHES, MIN_VS_SHOTS),
+            "dfn": _band_map(dfn, lambda k: k[1], MIN_VS_MATCHES, MIN_VS_SHOTS),
+            "att_all": _band_map(att_all, lambda k: 0, MIN_ALL_MATCHES, 50),
+            "dfn_all": _band_map(dfn_all, lambda k: 0, MIN_ALL_MATCHES, 50)}
+    _CONV[key] = info
+    return info
+
+
+def _pair_ok(b1, b2):
+    """attack band v defence band: both low, or one low and one mid. None = no data."""
+    if b1 is None or b2 is None:
+        return None
+    return b1 <= 0 and b2 <= 0 and min(b1, b2) == -1
+
+
+def conversion_flags(rule, home, away, side, info):
+    """-> (style version, all version): True keeps the pick, False removes it, None = not enough data."""
+    gh, ga = info["group"].get(home), info["group"].get(away)
+
+    def style(att_team, att_opp_group, def_team, def_opp_group):
+        if att_opp_group is None or def_opp_group is None:
+            return None
+        return _pair_ok(info["att"].get((att_team, att_opp_group)), info["dfn"].get((def_team, def_opp_group)))
+
+    def allv(att_team, def_team):
+        return _pair_ok(info["att_all"].get(att_team), info["dfn_all"].get(def_team))
+
+    def both(x, y):
+        return None if x is None or y is None else (x and y)
+
+    if rule == "A":
+        t, o = (home, away) if side == "H" else (away, home)
+        gt, go = (gh, ga) if side == "H" else (ga, gh)
+        return style(t, go, o, gt), allv(t, o)
+    return (both(style(home, ga, away, gh), style(away, gh, home, ga)),
+            both(allv(home, away), allv(away, home)))
+
+
+def _bands_of(d, group_of=lambda k: 0):
+    by = {}
+    for k, v in d.items():
+        by.setdefault(group_of(k), []).append((k, v))
+    out = {}
+    for g, items in by.items():
+        if len(items) < MIN_BAND_TEAMS:
+            continue
+        ct = cuts([v for _, v in items])
+        for k, v in items:
+            out[k] = disc(v, ct)
+    return out
+
+
+def win_info(prior, day, team_group):
+    key = (CUR["key"], "w", day)
+    if key in _CONV:
+        return _CONV[key]
+    rows = {}
+    for m in sorted(prior, key=lambda m: m["date"], reverse=True):
+        hg, ag = m["shots"]
+        rows.setdefault(m["home"], []).append(("H", m["away"], 3 if hg > ag else 1 if hg == ag else 0))
+        rows.setdefault(m["away"], []).append(("A", m["home"], 3 if ag > hg else 1 if hg == ag else 0))
+    f, vh, va, tp = {}, {}, {}, {}
+    for t, rs in rows.items():
+        if len(rs) >= MIN_FORM:
+            f[t] = mean([p for _, _, p in rs[:FORM_WINDOW]])
+        for ven, store in (("H", vh), ("A", va)):
+            x = [p for v, _, p in rs if v == ven]
+            if len(x) >= MIN_VENUE:
+                store[t] = mean(x)
+        by_g = {}
+        for _, o, p in rs:
+            g = team_group.get(o)
+            if g is not None:
+                by_g.setdefault(g, []).append(p)
+        for g, x in by_g.items():
+            if len(x) >= MIN_VS_MATCHES:
+                tp[(t, g)] = mean(x)
+    info = {"F": _bands_of(f), "VPH": _bands_of(vh), "VPA": _bands_of(va), "TP": _bands_of(tp, lambda k: k[1])}
+    _CONV[key] = info
+    return info
+
+
+def _pair_win(b_pick, b_opp):
+    """wins: pick's attack band must be high, the opponent's attack band low; one of the two may be mid. None = no data."""
+    if b_pick is None or b_opp is None:
+        return None
+    return b_pick >= 0 and b_opp <= 0 and (b_pick == 1 or b_opp == -1)
+
+
+def conversion_flags_win(home, away, side, info):
+    t, o = (home, away) if side == "H" else (away, home)
+    gt, go = info["group"].get(t), info["group"].get(o)
+    style = None
+    if gt is not None and go is not None:
+        style = _pair_win(info["att"].get((t, go)), info["att"].get((o, gt)))
+    return style, _pair_win(info["att_all"].get(t), info["att_all"].get(o))
+
+
+def win_picks(home, away, prior, day, g_h, g_a):
+    info = conv_info(prior, day)
+    w = win_info(prior, day, info["group"])
+    gh, ga = info["group"].get(home), info["group"].get(away)
+
+    def tri(team, side, opp_group):
+        f = w["F"].get(team)
+        vp = (w["VPH"] if side == "H" else w["VPA"]).get(team)
+        tp = w["TP"].get((team, opp_group)) if opp_group is not None else None
+        return f, vp, tp
+
+    h, a = tri(home, "H", ga), tri(away, "A", gh)
+    n = len(prior)
+    chance = {"H": sum(m["shots"][0] > m["shots"][1] for m in prior) / n, "A": sum(m["shots"][1] > m["shots"][0] for m in prior) / n}
+    res = {"H": g_h > g_a, "A": g_a > g_h}
+    teams = {"H": home, "A": away}
+    out = []
+
+    def add(rule, side):
+        out.append({"rule": rule, "d": day, "who": teams[side], "idx": 0, "won": res[side], "chance": chance[side]})
+
+    if None not in h[:2] and None not in a[:2]:
+        if h[0] == -1 and h[1] == -1 and a[0] == -1 and a[1] == -1 and h[2] is not None and a[2] is not None:
+            if h[2] == 1 and a[2] == -1:
+                add("W1", "H")
+            elif a[2] == 1 and h[2] == -1:
+                add("W1", "A")
+        for x, y, sx, sy in ((h, a, "H", "A"), (a, h, "A", "H")):
+            if x[0] == 1 and x[1] == -1 and y[0] == -1 and y[1] == 1:
+                add("W2a", sx)
+                add("W2b", sy)
+            if x[2] is not None and y[2] is not None and x[0] == -1 and x[1] == 1 and x[2] == 1 and y[0] == 1 and y[1] == -1 and y[2] == -1:
+                add("W3", sx)
+    return out
+
+
 def frozen_picks(game, prior, uni):
     """Picks of rule A (both teams) and rule B for one match. uni = counters of ALL eligible matches (the league's own base rate)."""
     rows = build_rows(prior)
@@ -2435,6 +2661,15 @@ def frozen_picks(game, prior, uni):
     i_t = intensity(hv, av)
     if i_t <= RULE_B_INDEX and passing and form_ok(hv, av, "under") and venue_ok(hv, av, "under"):
         out.append({"rule": "B", "d": day, "who": f"{home} v {away}", "idx": round(i_t), "won": (g_h + g_a) < LINE_TOTAL, "chance": chance_total})
+    out += win_picks(home, away, prior, day, g_h, g_a)
+    if out:
+        info = conv_info(prior, day)
+        for p in out:
+            side = "H" if p["who"] == home else "A"
+            if p["rule"] in WIN_RULES:
+                p["cv"], p["cvo"] = conversion_flags_win(home, away, side, info)
+            else:
+                p["cv"], p["cvo"] = conversion_flags(p["rule"], home, away, side, info)
     return out
 
 
@@ -2453,10 +2688,12 @@ def season_specs(code):
 
 
 def _save_path(code, name):
-    return os.path.join(CACHE_DIR, f"{SEASON_TAG}_{code}_{name.replace('/', '-')}.json")
+    return os.path.join(CACHE_DIR, f"frozen_{SEASON_TAG}_{code}_{name.replace('/', '-')}.json")
 
 
 def compute_season(code, name, s0, s1, t0, t1, done):
+    CUR["key"] = (code, name)
+    _CONV.clear()
     if not done:
         _purge_recent(code)
     use_league_rules(code)
@@ -2592,15 +2829,83 @@ def build_report(results, skipped, not_fetched):
     return "\n".join(out)
 
 
+def _two_prop(w1, n1, w2, n2):
+    if not n1 or not n2:
+        return None
+    p = (w1 + w2) / (n1 + n2)
+    se = math.sqrt(p * (1 - p) * (1 / n1 + 1 / n2))
+    return (w1 / n1 - w2 / n2) / se if se > 0 else 0.0
+
+
+def _row(label, sel):
+    w, n, hit, base, z, _ = vs_base(sel)
+    if not n:
+        return f"      {label:<46}no picks"
+    lo, hi = wilson(w, n)
+    return (f"      {label:<46}{w}/{n} won {100 * hit:.1f}%  (95% {100 * lo:.1f}-{100 * hi:.1f})  base {100 * base:.1f}%  "
+            f"edge {100 * (hit - base):+.1f}  z {z:+.2f}")
+
+
+def conv_report(results):
+    allp = [dict(p, league=c, season=s) for (c, s), r in results.items() for p in r["picks"]]
+    out = ["\n\n############ CONVERSION-RATE FILTER (last filter) ############",
+           "  STYLE = conversion measured against opponents of the same k-means style group (the filter you chose).",
+           "  ALL = conversion over all matches, no style split (reference only, to see whether the style split helps)."]
+    out.append("  WINS: the picked team's attack conversion must be high and the other team's low (one of them may be mid).")
+    names = (("A", "RULE A  team under 1.5"), ("B", "RULE B  match total under 2.5"),
+             ("W1", "RULE W1  both weak on form+venue, tactics decide -> WIN"), ("W2a", "RULE W2a  good form/bad venue v bad form/good venue -> pick good FORM to win"),
+             ("W2b", "RULE W2b  same matches -> pick good VENUE to win"), ("W3", "RULE W3  bad form, good venue+tactics v good form, bad venue+tactics -> WIN"))
+    for rule, nm in names:
+        sel = [p for p in allp if p["rule"] == rule]
+        out.append(f"\n===== {nm}: stages =====")
+        if not sel:
+            out.append("      no picks")
+            continue
+        out.append(_row("stage 0: rule as before", sel))
+        if rule in WIN_RULES:
+            out.append("      STAGE 0 VERDICT: " + verdict(rule, sel))
+            for s in sorted({p["season"] for p in sel}):
+                out.append(_row(f"  {s}", [p for p in sel if p["season"] == s]))
+        for flag, tag in (("cv", "STYLE"), ("cvo", "ALL")):
+            test = [p for p in sel if p.get(flag) is not None]
+            kept = [p for p in test if p[flag]]
+            gone = [p for p in test if not p[flag]]
+            out.append(f"    -- {tag} version --   testable {len(test)} of {len(sel)} picks (rest: not enough data)")
+            out.append(_row("testable picks, before the filter", test))
+            out.append(_row("KEPT by the filter", kept))
+            out.append(_row("REMOVED by the filter", gone))
+            kw, kn = sum(p["won"] for p in kept), len(kept)
+            gw, gn = sum(p["won"] for p in gone), len(gone)
+            z = _two_prop(kw, kn, gw, gn)
+            if z is not None:
+                out.append(f"      kept minus removed: {100 * (kw / kn - gw / gn):+.1f} pts   z {z:+.2f}   (positive = the filter removes the worse picks)")
+            if tag == "STYLE":
+                crit = PASS2[rule]
+                if kn:
+                    lo, _ = wilson(kw, kn)
+                    base = vs_base(kept)[3]
+                    checks = [(f"picks >= {crit['min_picks']}", kn >= crit["min_picks"]),
+                              (f"hit >= {100 * crit['min_hit']:.0f}%", kw / kn >= crit["min_hit"]),
+                              (f"Wilson lower {100 * lo:.1f}% > base {100 * base:.1f}%", lo > base),
+                              ("kept beat removed", gn > 0 and kw / kn > gw / gn)]
+                    head = "PASS" if all(ok for _, ok in checks) else "FAIL"
+                    out.append(f"      VERDICT (STYLE, kept picks): {head}   (" + "; ".join(f"{t}: {'yes' if ok else 'NO'}" for t, ok in checks) + ")")
+                out.append("      kept picks by season:")
+                for s in sorted({p["season"] for p in kept}):
+                    out.append(_row(f"  {s}", [p for p in kept if p["season"] == s]))
+    return "\n".join(out)
+
+
 def save_csv(results):
     folder = reports_folder()
     p1 = os.path.join(folder, f"frozen_picks_{TODAY.isoformat()}.csv")
     with open(p1, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(["rule", "league", "season", "date", "who", "index", "won", "pick_base_rate"])
+        w.writerow(["rule", "league", "season", "date", "who", "index", "won", "pick_base_rate", "conv_style", "conv_all"])
         for (c, s), r in sorted(results.items()):
             for p in sorted(r["picks"], key=lambda x: (x["d"], x["who"])):
-                w.writerow([p["rule"], c, s, p["d"], p["who"], p["idx"], int(p["won"]), f"{p['chance']:.4f}"])
+                w.writerow([p["rule"], c, s, p["d"], p["who"], p["idx"], int(p["won"]), f"{p['chance']:.4f}",
+                            "" if p.get("cv") is None else int(p["cv"]), "" if p.get("cvo") is None else int(p["cvo"])])
     return p1
 
 
@@ -2637,6 +2942,7 @@ def run_frozen():
         if fetch and (idx - lo + 1) % 5 == 0:
             backup_cache()
     text = build_report(results, skipped, not_fetched)
+    text += conv_report(results)
     print("\n" + text)
     folder = reports_folder()
     rp = os.path.join(folder, f"frozen_report_{TODAY.isoformat()}.txt")
