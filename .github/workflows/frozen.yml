@@ -1,0 +1,76 @@
+name: frozen-rule-verification
+
+# Run it from the Actions tab: pick "frozen-rule-verification", tap "Run workflow".
+# 6 jobs each scrape 10 leagues in parallel, then one job merges everything into the report.
+on:
+  workflow_dispatch:
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        slice: ["0,10", "10,20", "20,30", "30,40", "40,50", "50,60"]
+    env:
+      ARI_UT_DIR: ${{ github.workspace }}/ari_ut_data
+      ARI_SLICE: ${{ matrix.slice }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install beautifulsoup4
+      - name: Restore saved data from earlier runs
+        uses: actions/cache/restore@v4
+        with:
+          path: ari_ut_data
+          key: frozen-${{ matrix.slice }}-${{ github.run_id }}
+          restore-keys: frozen-${{ matrix.slice }}-
+      - name: Scrape and test this slice of leagues
+        timeout-minutes: 330
+        continue-on-error: true
+        run: python run_frozen.py
+      - name: Save data for the next run
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ari_ut_data
+          key: frozen-${{ matrix.slice }}-${{ github.run_id }}
+      - name: Keep the small result files
+        if: always()
+        run: |
+          mkdir -p results
+          cp ari_ut_data/espn_cache/frozen_* results/ 2>/dev/null || true
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-${{ strategy.job-index }}
+          path: results
+          if-no-files-found: ignore
+
+  report:
+    needs: scrape
+    if: always()
+    runs-on: ubuntu-latest
+    env:
+      ARI_UT_DIR: ${{ github.workspace }}/ari_ut_data
+      ARI_SLICE: "0,0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install beautifulsoup4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: results-*
+          merge-multiple: true
+          path: ari_ut_data/espn_cache
+      - name: Build the report (it is also printed in this log)
+        run: python run_frozen.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: report
+          path: ari_ut_data/ari_ut_shots_fouls_reports
