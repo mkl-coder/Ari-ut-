@@ -36,7 +36,9 @@ jobs:
       - name: Scrape and test this slice of leagues
         timeout-minutes: 330
         continue-on-error: true
-        run: python run_frozen.py
+        run: |
+          mkdir -p ari_ut_data/espn_cache
+          python run_frozen.py
       - name: Save data for the next run
         if: always()
         uses: actions/cache/save@v4
@@ -75,7 +77,9 @@ jobs:
           merge-multiple: true
           path: ari_ut_data/espn_cache
       - name: Build the report (it is also printed in this log)
-        run: python run_frozen.py
+        run: |
+          mkdir -p ari_ut_data/espn_cache
+          python run_frozen.py
       - uses: actions/upload-artifact@v4
         with:
           name: report
