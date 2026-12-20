@@ -11,7 +11,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        slice: ["0,10", "10,20", "20,30", "30,40", "40,50", "50,60"]
+        include:
+          - { tag: "a", slice: "0,10" }
+          - { tag: "b", slice: "10,20" }
+          - { tag: "c", slice: "20,30" }
+          - { tag: "d", slice: "30,40" }
+          - { tag: "e", slice: "40,50" }
+          - { tag: "f", slice: "50,60" }
     env:
       ARI_UT_DIR: ${{ github.workspace }}/ari_ut_data
       ARI_SLICE: ${{ matrix.slice }}
@@ -25,8 +31,8 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ari_ut_data
-          key: frozen-${{ matrix.slice }}-${{ github.run_id }}
-          restore-keys: frozen-${{ matrix.slice }}-
+          key: frozen-${{ matrix.tag }}-${{ github.run_id }}
+          restore-keys: frozen-${{ matrix.tag }}-
       - name: Scrape and test this slice of leagues
         timeout-minutes: 330
         continue-on-error: true
@@ -36,7 +42,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ari_ut_data
-          key: frozen-${{ matrix.slice }}-${{ github.run_id }}
+          key: frozen-${{ matrix.tag }}-${{ github.run_id }}
       - name: Keep the small result files
         if: always()
         run: |
@@ -46,7 +52,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: results-${{ strategy.job-index }}
+          name: results-${{ matrix.tag }}
           path: results
           if-no-files-found: ignore
 
