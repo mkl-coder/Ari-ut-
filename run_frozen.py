@@ -4,6 +4,8 @@
 #   ARI_UT_DIR  folder for saved data (default: ari_ut_data next to this file)
 #   ARI_SLICE   "start,end" = which leagues of LEAGUES to scrape in this run (default: all). Others are read from saved results only.
 import os
+import io
+import contextlib
 HERE_DIR = os.environ.get("ARI_UT_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "ari_ut_data")
 os.makedirs(HERE_DIR, exist_ok=True)
 os.environ["ARI_UT_DIR"] = HERE_DIR
@@ -3093,6 +3095,109 @@ def save_csv(results):
     return p1
 
 
+# ---------------- REFEREE-LED FOULS TEST (separate from the frozen rules; top leagues) ----------------
+REFT_LEAGUES = [c for c in RUN_LEAGUES if not c.startswith("uefa.")]
+REFT_SEASONS = [("2024/25", date(2024, 7, 15), date(2025, 5, 31)),
+           ("2025/26", date(2025, 7, 15), date(2026, 5, 31))]
+REFT_MINS = (3, 5)                       # games a referee needs before his average counts
+REFT_TESTS = ("1: both", "2: one + MID")
+
+
+def reft_which(pick, a, b):
+    """a, b = passing bands (-1 low, 0 mid, 1 high). Under wants high passing, over wants low."""
+    want = 1 if pick == "under" else -1
+    if a == want and b == want:
+        return REFT_TESTS[0]
+    if sorted((a, b)) == sorted((want, 0)):
+        return REFT_TESTS[1]
+    return None
+
+
+def reft_picks_for(game, prior):
+    home, away = game["home"], game["away"]
+    for team in (home, away):
+        if sum(team in (m["home"], m["away"]) for m in prior) < MIN_TEAM_GAMES:
+            return []
+    bands = pass_bands(prior)
+    if home not in bands or away not in bands:
+        return []
+    lines, out = match_lines(prior), []
+    for kind in ("fouls", "fouls1h"):
+        ln = lines.get(kind)
+        if not ln or not game.get(kind) or not game.get("ref"):
+            continue
+        ref = [sum(m[kind]) for m in prior if m.get("ref") == game["ref"] and m.get(kind)]
+        if not ref:
+            continue
+        pick = {"L": "under", "H": "over"}.get(_band(mean(ref), ln))
+        test = pick and reft_which(pick, bands[home], bands[away])
+        if not test:
+            continue
+        line = ln[pick]
+        hit = lambda t: t > line if pick == "over" else t < line
+        before = [sum(m[kind]) for m in prior if m.get(kind)]
+        out.append({"kind": kind, "pick": pick, "test": test, "ref_n": len(ref),
+                    "won": hit(sum(game[kind])), "chance": sum(map(hit, before)) / len(before)})
+    return out
+
+
+def reft_row(sel):
+    if not sel:
+        return "no picks"
+    won, n = sum(p["won"] for p in sel), len(sel)
+    return f"{won}/{n} won ({100 * won / n:.0f}%)   any match {100 * sum(p['chance'] for p in sel) / n:.0f}%"
+
+
+def reft_report(picks):
+    for ref_min in REFT_MINS:
+        print(f"\n===== referee needs {ref_min} games =====")
+        for kind in ("fouls", "fouls1h"):
+            for test in REFT_TESTS:
+                print(f"\n  {LABELS[kind]}  test {test}")
+                for season, *_ in REFT_SEASONS:
+                    for pick in ("under", "over"):
+                        sel = [p for p in picks if p["kind"] == kind and p["test"] == test and p["pick"] == pick
+                               and p["season"] == season and p["ref_n"] >= ref_min]
+                        print(f"    {season} {pick:<6} {reft_row(sel)}")
+
+
+def reft_by_league(picks):
+    print("\n===== by league (both seasons and markets together, referee needs %d games) =====" % REFT_MINS[0])
+    for code in REFT_LEAGUES:
+        print(f"\n  {code}")
+        for test in REFT_TESTS:
+            print(f"    test {test:<14} {reft_row([p for p in picks if p['league'] == code and p['test'] == test])}")
+
+
+def reft_run():
+    print("Leagues tested:", ", ".join(REFT_LEAGUES))
+    picks = []
+    for code in REFT_LEAGUES:
+        use_league_rules(code)
+        for season, start, end in REFT_SEASONS:
+            print(f"\n{code} {season}", flush=True)
+            matches = load_season(code, start, end)
+            for game in matches:
+                prior = [m for m in matches if m["date"][:10] < game["date"][:10]]
+                for p in reft_picks_for(game, prior):
+                    picks.append(dict(p, season=season, league=code))
+    return picks
+
+
+def reft_text():
+    """The referee test as text for the report. A failure here never loses the frozen report."""
+    buf = io.StringIO()
+    try:
+        picks = reft_run()
+        with contextlib.redirect_stdout(buf):
+            print("Leagues tested:", ", ".join(REFT_LEAGUES))
+            reft_report(picks)
+            reft_by_league(picks)
+    except Exception as e:
+        buf.write(f"\n  referee test failed: {type(e).__name__}: {e}")
+    return "\n\n===== REFEREE + PASSING FOULS TEST =====\n" + buf.getvalue()
+
+
 def run_frozen():
     results, skipped, not_fetched = {}, [], 0
     lo, hi = FETCH_SLICE
@@ -3129,6 +3234,8 @@ def run_frozen():
     text += conv_report(results)
     text += foul_report(results)
     text += foul_compare(results)
+    if lo == 0:                      # once, in the first batch only
+        text += reft_text()
     print("\n" + text)
     folder = reports_folder()
     rp = os.path.join(folder, f"frozen_report_{TODAY.isoformat()}.txt")
