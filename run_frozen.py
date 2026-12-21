@@ -2313,7 +2313,7 @@ LINE_TEAM, LINE_TOTAL = 1.5, 2.5
 RULE_A_INDEX = 70            # team index limit
 RULE_B_INDEX = 30            # match index limit
 PASS_RULE = "passes, same as fouls"
-SEASON_TAG = "conv_v1"       # picks are saved per league-season under this tag (new tag: the conversion filter is part of every saved pick)
+SEASON_TAG = "conv_v5"       # picks are saved per league-season under this tag (new tag: the conversion filter is part of every saved pick)
 
 # ---------------- CONVERSION-RATE FILTER (the last filter, frozen) ----------------
 # Attack conversion = goals scored / shots taken.  Defence conversion = goals conceded / shots faced.  Past matches only (season to date).
@@ -2334,7 +2334,7 @@ PASS2 = {                    # pre-registered for the picks KEPT by the conversi
 }
 # A filtered rule PASSES only if: picks >= min_picks, hit rate >= min_hit, Wilson lower bound > base rate, AND kept picks beat the removed ones.
 
-# ---------------- WIN RULES (pick the team to WIN; a draw counts as a loss) ----------------
+# ---------------- WIN RULES (DRAW NO BET: pick the team to win; a drawn match is void and left out of the picks) ----------------
 # Per team, from past matches only (points: win 3, draw 1, loss 0), each variable -1 / 0 / +1 = bottom / middle / top third of the league:
 #   F  (form)             = points per game over the last FORM_WINDOW matches
 #   VP (venue performance)= points per game in matches at today's venue (home for the home team, away for the away team)
@@ -2347,8 +2347,8 @@ PASS2 = {                    # pre-registered for the picks KEPT by the conversi
 #   Same tolerance as the unders: it passes when both are as wanted, or one is as wanted and the other mid
 #   (pick high + opponent low, pick high + opponent mid, or pick mid + opponent low). Each team's conversion is measured against the other's style group.
 WIN_RULES = ("W1", "W2a", "W2b", "W3")
-PASS_W = {"min_picks": 200, "min_hit": 0.60}       # before the conversion filter (pre-registered)
-PASS2_W = {"min_picks": 100, "min_hit": 0.60}      # picks KEPT by the conversion filter, which must also beat the removed ones
+PASS_W = {"min_picks": 200, "min_hit": 0.65}       # before the conversion filter (pre-registered; draws are void, so the bar is a draw-no-bet win rate)
+PASS2_W = {"min_picks": 100, "min_hit": 0.65}      # picks KEPT by the conversion filter, which must also beat the removed ones
 
 # ---------------- PRE-REGISTERED PASS CRITERIA (edit before the first run, not after) ----------------
 PASS = {
@@ -2384,9 +2384,30 @@ LEAGUES = [
 CALENDAR = {"swe.1", "nor.1", "fin.1", "irl.1", "isl.1", "usa.1", "usa.usl.1", "mex.1", "bra.1", "bra.2", "arg.1", "col.1", "chi.1",
             "uru.1", "par.1", "per.1", "ecu.1", "ven.1", "bol.1", "crc.1", "jpn.1", "kor.1", "chn.1"}
 
+# ---------------- FOULS RANGE BETS (match total fouls) ----------------
+# 1. Each team's own history of MATCH-TOTAL fouls (both teams' fouls, in the matches it played) gives its own low / mid / high bands (thirds).
+#    The bands are built from its matches OLDER than the last FOUL_RECENT, so the recent form does not define its own yardstick.
+# 2. Three averages are placed on those bands: FORM (last 5 matches), VENUE (last 5 at today's venue, at least 3) and STYLE (matches against
+#    opponents of today's opponent's k-means style group, at least 3). A team QUALIFIES when all three land in the SAME band.
+#    The two teams do not have to be in the same band.
+# 3. The band's edges (low edge, high edge) of the two teams are averaged -> one match RANGE (rounded), e.g. 12-15.
+# 4. Bets: OVER (low edge - offset) and UNDER (high edge + offset), offsets 0.0 / 0.5 / 1.0 / 1.5 (0.0 = the range edge itself; a whole-number line that is hit exactly is a push = void, left out).
+# 5. The PASS GROUP picks the side: an OVER needs "passes, same as fouls" to allow an over (neither team HIGH passes), an UNDER needs it to allow
+#    an under (neither team LOW passes). If it allows both, both bets are taken; "decisive" = it allows exactly one.
+# 6. REFEREE (last filter, reported as kept / removed): his average match-total fouls over at least FOUL_REF_MIN earlier matches (this season only)
+#    on the league's thirds. OVER needs HIGH or MID, UNDER needs LOW or MID.
+FOUL_MIN_HIST = 14
+FOUL_RECENT = 5
+FOUL_MIN_VENUE = 3
+FOUL_MIN_STYLE = 3
+FOUL_REF_MIN = 10
+FOUL_OFFSETS = (0.0, 0.5, 1.0, 1.5)
+FOUL_PASS = {"min_picks": 300}   # pre-registered: a fouls line needs 300+ bets AND a Wilson 95% lower bound above its base rate
+
 _FROZEN_TEXT = json.dumps([MIN_PRIOR, LINE_TEAM, LINE_TOTAL, RULE_A_INDEX, RULE_B_INDEX, PASS_RULE, MIN_TEAM_GAMES,
                            FORM_WINDOW, MIN_FORM, MIN_VENUE, W_SF, W_VS, W_CF, W_VC, LOW_PCT, HIGH_PCT, PASS_MIN_GAMES,
-                           K_GROUPS, MIN_VS_MATCHES, MIN_VS_SHOTS, MIN_ALL_MATCHES, MIN_BAND_TEAMS, PASS, PASS2, WIN_RULES])
+                           K_GROUPS, MIN_VS_MATCHES, MIN_VS_SHOTS, MIN_ALL_MATCHES, MIN_BAND_TEAMS, PASS, PASS2, WIN_RULES,
+                           FOUL_MIN_HIST, FOUL_RECENT, FOUL_MIN_VENUE, FOUL_MIN_STYLE, FOUL_REF_MIN, FOUL_OFFSETS, FOUL_PASS])
 FINGERPRINT = hashlib.sha1(_FROZEN_TEXT.encode()).hexdigest()[:10]
 
 
@@ -2596,6 +2617,8 @@ def conversion_flags_win(home, away, side, info):
 
 
 def win_picks(home, away, prior, day, g_h, g_a):
+    if g_h == g_a:      # draw no bet: a drawn match is void (stake returned), so it is not a pick
+        return []
     info = conv_info(prior, day)
     w = win_info(prior, day, info["group"])
     gh, ga = info["group"].get(home), info["group"].get(away)
@@ -2607,8 +2630,10 @@ def win_picks(home, away, prior, day, g_h, g_a):
         return f, vp, tp
 
     h, a = tri(home, "H", ga), tri(away, "A", gh)
-    n = len(prior)
-    chance = {"H": sum(m["shots"][0] > m["shots"][1] for m in prior) / n, "A": sum(m["shots"][1] > m["shots"][0] for m in prior) / n}
+    hw = sum(m["shots"][0] > m["shots"][1] for m in prior)
+    aw = sum(m["shots"][1] > m["shots"][0] for m in prior)
+    dec = hw + aw      # base rate = share of DECISIVE past matches won by that side (draws left out)
+    chance = {"H": hw / dec if dec else 0.5, "A": aw / dec if dec else 0.5}
     res = {"H": g_h > g_a, "A": g_a > g_h}
     teams = {"H": home, "A": away}
     out = []
@@ -2629,6 +2654,85 @@ def win_picks(home, away, prior, day, g_h, g_a):
             if x[2] is not None and y[2] is not None and x[0] == -1 and x[1] == 1 and x[2] == 1 and y[0] == 1 and y[1] == -1 and y[2] == -1:
                 add("W3", sx)
     return out
+
+
+def _foul_hist(prior, day):
+    key = (CUR["key"], "fh", day)
+    if key in _CONV:
+        return _CONV[key]
+    h = {}
+    for m in sorted(prior, key=lambda m: m["date"], reverse=True):
+        tot = sum(m["fouls"])
+        h.setdefault(m["home"], []).append(("H", m["away"], tot))
+        h.setdefault(m["away"], []).append(("A", m["home"], tot))
+    _CONV[key] = h
+    return h
+
+
+def _foul_team(hist, venue, opp_group, group):
+    """-> (band, low edge, high edge) when form, venue and style all fall in the same band of the team's own range, else None."""
+    if len(hist) < FOUL_MIN_HIST or opp_group is None:
+        return None
+    older = [t for _, _, t in hist[FOUL_RECENT:]]
+    ct = cuts(older)
+    ven = [t for v, _, t in hist if v == venue][:FOUL_RECENT]
+    sty = [t for _, o, t in hist if group.get(o) == opp_group]
+    if len(ven) < FOUL_MIN_VENUE or len(sty) < FOUL_MIN_STYLE:
+        return None
+    b = (disc(mean([t for _, _, t in hist[:FOUL_RECENT]]), ct), disc(mean(ven), ct), disc(mean(sty), ct))
+    if not (b[0] == b[1] == b[2]):
+        return None
+    lo_e, hi_e = {-1: (min(older), ct[0]), 0: (ct[0], ct[1]), 1: (ct[1], max(older))}[b[0]]
+    return b[0], lo_e, hi_e
+
+
+def foul_picks(game, prior, day, pb):
+    if pb is None:
+        return []
+    over_ok = _avoid({"pick": "over", "pb": pb}, PASS_RULE) is True
+    under_ok = _avoid({"pick": "under", "pb": pb}, PASS_RULE) is True
+    if not (over_ok or under_ok):
+        return []
+    info = conv_info(prior, day)
+    group = info["group"]
+    home, away = game["home"], game["away"]
+    hist = _foul_hist(prior, day)
+    a = _foul_team(hist.get(home, []), "H", group.get(away), group)
+    b = _foul_team(hist.get(away, []), "A", group.get(home), group)
+    if a is None or b is None:
+        return []
+    lo, hi = round((a[1] + b[1]) / 2), round((a[2] + b[2]) / 2)
+    tots = [sum(m["fouls"]) for m in prior]
+    total = sum(game["fouls"])
+    ref, ref_flag = game.get("ref"), None
+    if ref:
+        rt = [sum(m["fouls"]) for m in prior if m.get("ref") == ref]
+        if len(rt) >= FOUL_REF_MIN:
+            rb = disc(mean(rt), cuts(tots))
+            ref_flag = {"O": rb >= 0, "U": rb <= 0}
+    decisive = over_ok != under_ok
+    mkey = (CUR["key"], "ml", day)
+    if mkey not in _CONV:
+        _CONV[mkey] = match_lines(prior).get("fouls")
+    lgl = _CONV[mkey]
+    out = []
+    for off in FOUL_OFFSETS:
+        for side, ok in (("O", over_ok), ("U", under_ok)):
+            if not ok:
+                continue
+            line = lo - off if side == "O" else hi + off
+            if total == line:
+                continue                      # push: the stake is returned, not a bet
+            won = total > line if side == "O" else total < line
+            ow, ol = sum(t > line for t in tots), sum(t < line for t in tots)
+            chance = (ow if side == "O" else ol) / (ow + ol) if ow + ol else 0.5
+            lg_line = None if not lgl else (lgl["over"] if side == "O" else lgl["under"])
+            lg_won = None if lg_line is None or total == lg_line else (total > lg_line if side == "O" else total < lg_line)
+            out.append({"rule": f"F{side}{off}", "d": day, "who": f"{home} v {away}", "idx": hi - lo, "won": won, "chance": chance,
+                        "ref": None if ref_flag is None else ref_flag[side], "dec": decisive, "lo": lo, "hi": hi, "side": side, "line": line,
+                        "lg_line": lg_line, "lg_won": lg_won})
+    return out
+
 
 
 def frozen_picks(game, prior, uni):
@@ -2662,6 +2766,7 @@ def frozen_picks(game, prior, uni):
     if i_t <= RULE_B_INDEX and passing and form_ok(hv, av, "under") and venue_ok(hv, av, "under"):
         out.append({"rule": "B", "d": day, "who": f"{home} v {away}", "idx": round(i_t), "won": (g_h + g_a) < LINE_TOTAL, "chance": chance_total})
     out += win_picks(home, away, prior, day, g_h, g_a)
+    foul = foul_picks(game, prior, day, pb)
     if out:
         info = conv_info(prior, day)
         for p in out:
@@ -2670,7 +2775,7 @@ def frozen_picks(game, prior, uni):
                 p["cv"], p["cvo"] = conversion_flags_win(home, away, side, info)
             else:
                 p["cv"], p["cvo"] = conversion_flags(p["rule"], home, away, side, info)
-    return out
+    return out + foul
 
 
 def season_specs(code):
@@ -2853,8 +2958,8 @@ def conv_report(results):
            "  ALL = conversion over all matches, no style split (reference only, to see whether the style split helps)."]
     out.append("  WINS: the picked team's attack conversion must be high and the other team's low (one of them may be mid).")
     names = (("A", "RULE A  team under 1.5"), ("B", "RULE B  match total under 2.5"),
-             ("W1", "RULE W1  both weak on form+venue, tactics decide -> WIN"), ("W2a", "RULE W2a  good form/bad venue v bad form/good venue -> pick good FORM to win"),
-             ("W2b", "RULE W2b  same matches -> pick good VENUE to win"), ("W3", "RULE W3  bad form, good venue+tactics v good form, bad venue+tactics -> WIN"))
+             ("W1", "RULE W1  both weak on form+venue, tactics decide -> WIN (draw no bet)"), ("W2a", "RULE W2a  good form/bad venue v bad form/good venue -> pick good FORM (draw no bet)"),
+             ("W2b", "RULE W2b  same matches -> pick good VENUE (draw no bet)"), ("W3", "RULE W3  bad form, good venue+tactics v good form, bad venue+tactics -> WIN (draw no bet)"))
     for rule, nm in names:
         sel = [p for p in allp if p["rule"] == rule]
         out.append(f"\n===== {nm}: stages =====")
@@ -2893,6 +2998,85 @@ def conv_report(results):
                 out.append("      kept picks by season:")
                 for s in sorted({p["season"] for p in kept}):
                     out.append(_row(f"  {s}", [p for p in kept if p["season"] == s]))
+    return "\n".join(out)
+
+
+def foul_report(results):
+    allp = [dict(p, league=c, season=s) for (c, s), r in results.items() for p in r["picks"]]
+    out = ["\n\n############ FOULS RANGE BETS (team bands -> match range -> over / under; the pass group picks the side) ############",
+           f"  Team qualifies when form, venue and style averages land in the same band of its OWN range. Offsets {FOUL_OFFSETS} = how far outside the range edge the line sits.",
+           f"  Pre-registered: a line needs {FOUL_PASS['min_picks']}+ bets and a Wilson 95% lower bound above its base rate. Fair odds = 1 / hit rate (the price you need)."]
+    for side, nm in (("O", "OVER  (line = range low edge - offset)"), ("U", "UNDER (line = range high edge + offset)")):
+        for off in FOUL_OFFSETS:
+            sel = [p for p in allp if p["rule"] == f"F{side}{off}"]
+            out.append(f"\n===== {nm}, offset {off} =====")
+            if not sel:
+                out.append("      no bets")
+                continue
+            w, n, hit, base, z, _ = vs_base(sel)
+            lo, _hi = wilson(w, n)
+            ok = n >= FOUL_PASS["min_picks"] and lo > base
+            out.append(_row("all bets (pass group allows this side)", sel) + f"   fair odds {1 / hit:.2f}")
+            out.append(f"      VERDICT: {'PASS' if ok else 'FAIL'}   (bets >= {FOUL_PASS['min_picks']}: {'yes' if n >= FOUL_PASS['min_picks'] else 'NO'}; "
+                       f"Wilson lower {100 * lo:.1f}% > base {100 * base:.1f}%: {'yes' if lo > base else 'NO'})   average range width {sum(p['idx'] for p in sel) / n:.1f} fouls")
+            dec = [p for p in sel if p["dec"]]
+            if dec:
+                out.append(_row("pass group decisive (allows only this side)", dec))
+            kept = [p for p in sel if p["ref"] is True]
+            gone = [p for p in sel if p["ref"] is False]
+            out.append(_row("referee SUPPORTS (kept)", kept))
+            out.append(_row("referee CONTRADICTS (removed)", gone))
+            kn, gn = len(kept), len(gone)
+            if kn and gn:
+                zz = _two_prop(sum(p["won"] for p in kept), kn, sum(p["won"] for p in gone), gn)
+                out.append(f"      kept minus removed: {100 * (sum(p['won'] for p in kept) / kn - sum(p['won'] for p in gone) / gn):+.1f} pts   z {zz:+.2f}")
+            out.append("      by season:")
+            for s in sorted({p["season"] for p in sel}):
+                out.append(_row(f"  {s}", [p for p in sel if p["season"] == s]))
+    return "\n".join(out)
+
+
+def foul_compare(results):
+    """Is our line more FAVOURABLE than the league line? Favourable = the longer price: an OVER line HIGHER than the league's over line,
+    an UNDER line LOWER than the league's under line. Every bet counts, whatever any other forecast says."""
+    allp = [dict(p, league=c, season=s) for (c, s), r in results.items() for p in r["picks"]]
+    out = ["\n\n############ OUR LINE v THE LEAGUE LINE (is the new line more favourable?) ############",
+           "  League line = from the league's own match totals before the game: OVER = just over the top of the low third, UNDER = just over the top of the middle third.",
+           "  Favourable = longer price: an OVER line HIGHER than the league's, an UNDER line LOWER than the league's (gain in fouls, positive = more favourable).",
+           "  'league line, same matches' = what the league line would have scored on exactly the same matches (a push there is left out)."]
+
+    def gain(p):
+        return (p["line"] - p["lg_line"]) if p["side"] == "O" else (p["lg_line"] - p["line"])
+
+    for side, nm in (("O", "OVER"), ("U", "UNDER")):
+        for off in FOUL_OFFSETS:
+            sel = [p for p in allp if p["rule"] == f"F{side}{off}" and p.get("lg_line") is not None]
+            out.append(f"\n===== {nm}, offset {off} =====")
+            if not sel:
+                out.append("      no bets")
+                continue
+            g = sorted(gain(p) for p in sel)
+            more, same, less = sum(x > 1e-9 for x in g), sum(abs(x) <= 1e-9 for x in g), sum(x < -1e-9 for x in g)
+            out.append(f"      {len(sel)} bets: our line more favourable in {more} ({100 * more / len(sel):.0f}%), equal in {same}, less favourable in {less}   "
+                       f"average gain {sum(g) / len(g):+.2f} fouls   median {g[len(g) // 2]:+.1f}")
+            both = [p for p in sel if p["lg_won"] is not None]
+            out.append(_row("our line", sel))
+            if both:
+                lw = sum(p["lg_won"] for p in both)
+                ow = sum(p["won"] for p in both)
+                out.append(f"      league line, same matches                     {lw}/{len(both)} won {100 * lw / len(both):.1f}%   fair odds {len(both) / max(lw, 1):.2f}"
+                           f"   (ours on the same matches: {100 * ow / len(both):.1f}%, fair odds {len(both) / max(ow, 1):.2f})")
+            if off in (0.0, 1.0):
+                out.append(f"      by league (offset {off}):")
+                out.append(f"        {'league':<12}{'bets':<6}{'more fav %':<12}{'avg gain':<10}{'our hit %':<11}{'league-line hit %'}")
+                rows_ = []
+                for lg in sorted({p["league"] for p in sel}):
+                    ls = [p for p in sel if p["league"] == lg]
+                    gg = [gain(p) for p in ls]
+                    lb = [p for p in ls if p["lg_won"] is not None]
+                    rows_.append((len(ls), f"        {lg:<12}{len(ls):<6}{100 * sum(x > 1e-9 for x in gg) / len(ls):<12.0f}{sum(gg) / len(gg):<+10.2f}"
+                                  f"{100 * sum(p['won'] for p in ls) / len(ls):<11.1f}{(100 * sum(p['lg_won'] for p in lb) / len(lb)) if lb else float('nan'):.1f}"))
+                out += [t for _, t in sorted(rows_, key=lambda r: -r[0])]
     return "\n".join(out)
 
 
@@ -2943,6 +3127,8 @@ def run_frozen():
             backup_cache()
     text = build_report(results, skipped, not_fetched)
     text += conv_report(results)
+    text += foul_report(results)
+    text += foul_compare(results)
     print("\n" + text)
     folder = reports_folder()
     rp = os.path.join(folder, f"frozen_report_{TODAY.isoformat()}.txt")
